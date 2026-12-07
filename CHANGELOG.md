@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.4.1] 2026-12-07
+
+### Security & Dependencies
+
+- Закрыты уязвимости `govulncheck` (`GO-2026-6974` в `go.opentelemetry.io/otel/trace`,
+  `GO-2026-6629` в `golang.org/x/text`) и обновлён отозванный `github.com/gabriel-vasile/mimetype`
+  (`v1.4.15` → `v1.4.16`).
+- Обновлены зависимости: `go.opentelemetry.io/otel` `v1.43.0` → `v1.48.0`,
+  `github.com/jackc/pgx/v5` `v5.10.0` → `v5.13.0`, `github.com/gin-contrib/cors` `v1.7.7` → `v1.7.11`,
+  `github.com/quic-go/quic-go` `v0.61.0` → `v0.66.0`, `go.mongodb.org/mongo-driver/v2` `v2.8.0` → `v2.10.1`,
+  `golang.org/x/{crypto,net,text,sys,sync}`, `github.com/stretchr/testify` `v1.11.1` → `v1.12.1`.
+- Минимальная версия Go и CI/Release workflows подняты до Go `1.26`.
+
+## [1.4.0] 2026-12-07
+
+### Added
+
+- **Нативный OpenTelemetry-трейсинг** (`pkg/tracing`, обратная совместимость 100%, без
+  настроенного `TracerProvider` работает как no-op):
+  - `ChannelDag.PushContext` и `DebugDag.PushContext` для привязки запуска DAG к родительскому `context.Context` (`Push` делегирует в `PushContext`).
+  - `TaskContext.Ctx` и `TaskContext.Context()` для передачи активного спана в SQL-ассеты, тесты и кастомные raw Go-ассеты.
+  - Иерархия спанов: `teal.dag <name>` → `teal.asset <assetName>` → `teal.sql.<op>` (`create_table`, `insert`, `truncate_table`, `create_view`, `custom`, `dataframe`, `persist_inputs`) и `teal.test <testName>` (для ассет- и root-тестов).
+  - `pgx.QueryTracer` в `PostgresDBEngine.Connect()` (создаёт дочерние спаны `pgx.query`, только если во входящем `ctx` есть активный спан; `pgx.ErrNoRows` не помечается ошибкой).
+  - Race-тесты в `pkg/tracing`, `pkg/dags` и `pkg/drivers`.
+
 ## [1.3.0] 2026-08-07
 
 ### Fixed

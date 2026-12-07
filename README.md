@@ -1111,6 +1111,112 @@ Test profiles can be defined in test SQL files using the same template syntax as
 |description|String||Optional description of what the test validates, displayed in UI and API responses.|
 |connection|String|profile.connection|The connection name from `config.yaml`.|
 
+## OpenTelemetry Tracing
+
+Starting from **v1.4.0**, Teal includes native OpenTelemetry tracing (`github.com/go-teal/teal/pkg/tracing`). Teal depends only on the lightweight OpenTelemetry API (`go.opentelemetry.io/otel` + `go.opentelemetry.io/otel/trace`), so when no `TracerProvider` is registered by your application, tracing is a zero-cost no-op.
+
+### How to Activate
+
+Register an OpenTelemetry `TracerProvider` via `otel.SetTracerProvider(tp)` in your application's `main.go` before running the DAG, and call `tp.Shutdown(ctx)` before exit so buffered spans are flushed:
+
+```go
+package main
+
+import (
+	"context"
+	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.34.0"
+)
+
+func initTracing(ctx context.Context) func(context.Context) error {
+	exporter, err := otlptracehttp.New(ctx,
+		otlptracehttp.WithEndpointURL("https://your-otlp-endpoint:4318/v1/traces"),
+		// Optional auth header, e.g. for GitLab Observability / Grafana / Honeycomb:
+		// otlptracehttp.WithHeaders(map[string]string{"Private-Token": os.Getenv("OTLP_TOKEN")}),
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	res := resource.NewSchemaless(
+		semconv.ServiceName("my-teal-pipeline"),
+		semconv.DeploymentEnvironmentName("production"),
+	)
+
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(exporter),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithResource(res),
+	)
+	otel.SetTracerProvider(tp)
+	return tp.Shutdown
+}
+```
+
+Then in `main()`:
+
+```go
+shutdown := initTracing(context.Background())
+defer func() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = shutdown(ctx)
+}()
+
+// Run your DAG as usual — spans are emitted automatically:
+wg := dag.Run()
+outputs := <-dag.Push(taskID, inputData, make(chan map[string]interface{}))
+dag.Stop()
+wg.Wait()
+```
+
+### Attaching to an Existing Parent Context
+
+Both `*dags.ChannelDag` and `*dags.DebugDag` expose `PushContext(ctx, taskId, data, resultChan)` so you can attach a DAG run to an incoming trace context (e.g., from an HTTP handler, cron trigger, or message consumer):
+
+```go
+outputs := <-channelDag.PushContext(parentCtx, taskID, inputData, make(chan map[string]interface{}))
+```
+
+Inside custom **Raw Assets**, use `ctx.Context()` to propagate the active asset span into outbound HTTP calls, custom child spans, or direct `pgxpool.Pool` queries:
+
+```go
+func MyRawAsset(ctx *processing.TaskContext, profile *configs.ModelProfile) (interface{}, error) {
+	goCtx := ctx.Context() // carries active "teal.asset <name>" span
+	pool := core.GetInstance().GetDBConnection(profile.Connection).GetRawConnection().(*pgxpool.Pool)
+	// Queries executed with goCtx automatically produce child "pgx.query" spans
+	_, err := pool.Exec(goCtx, "SELECT 1")
+	return nil, err
+}
+```
+
+### Span Hierarchy & Attributes
+
+Each DAG execution produces a waterfall trace with instrumentation scope `github.com/go-teal/teal`:
+
+```text
+teal.dag <DagInstanceName>                      (Internal — root span for the DAG run)
+├── teal.asset <stage.model_a>                  (Internal — per-asset execution)
+│   ├── teal.sql.<op>                           (Client   — create_table | insert | truncate_table | create_view | custom | dataframe | persist_inputs)
+│   └── teal.test <stage.test_name>             (Internal — asset-level SQL data-quality test)
+├── teal.asset <stage.model_b>                  (Internal — skipped downstream marked teal.asset.skipped=true)
+│   └── pgx.query                               (Client   — emitted automatically when raw assets query pgxpool with ctx.Context())
+└── teal.test root.<test_name>                  (Internal — root-level SQL data-quality test)
+```
+
+| Span | Key Attributes |
+|------|----------------|
+| `teal.dag <name>` | `teal.dag.name`, `teal.dag.uuid`, `teal.dag.mode` (`channel`\|`debug`), `teal.task.id`, `teal.task.uuid`, `teal.dag.assets_count` |
+| `teal.asset <name>` | `teal.dag.name`, `teal.task.id`, `teal.task.uuid`, `teal.asset.name`, `teal.asset.type` (`sql`\|`raw`), `teal.asset.materialization`, `teal.db.connection`, `teal.asset.skipped`, `teal.asset.tests_total`, `teal.asset.tests_passed`, `teal.asset.tests_failed` |
+| `teal.sql.<op>` | `teal.asset.name`, `teal.sql.operation`, `teal.db.connection`, `db.query.text` (UTF-8 truncated to 4096 bytes) |
+| `teal.test <name>` | `teal.test.name`, `teal.test.scope` (`asset`\|`root`), `teal.test.status` (`SUCCESS`\|`FAILED`\|`NOT_FOUND`), `teal.db.connection`, `db.query.text` |
+| `pgx.query` | `db.system.name=postgresql`, `db.system=postgresql`, `db.namespace`, `db.query.text` (only emitted when `ctx` carries an active span; `pgx.ErrNoRows` is not recorded as an error) |
+
 ## Docker Deployment
 
 The generated `Dockerfile` is specifically optimized for **DuckDB compatibility** and uses **Debian bookworm** base images (`golang:bookworm` for build stage, `debian:bookworm-slim` for runtime). The final image size is approximately **311MB** with embedded DuckDB bindings.
