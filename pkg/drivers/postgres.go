@@ -61,7 +61,13 @@ func (d *PostgresDBEngine) Connect() error {
 		connectionParams = append(connectionParams, fmt.Sprintf("pool_max_conns=%d", d.dbConnection.Config.PoolMaxConns))
 	}
 
-	d.db, err = pgxpool.New(context.Background(), strings.Join(connectionParams, " "))
+	poolCfg, err := pgxpool.ParseConfig(strings.Join(connectionParams, " "))
+	if err != nil {
+		return err
+	}
+	poolCfg.ConnConfig.Tracer = newPgxTracer(d.dbConnection.Config.Database)
+
+	d.db, err = pgxpool.NewWithConfig(context.Background(), poolCfg)
 	log.Debug().Msg("Connected")
 	if err != nil {
 		return err

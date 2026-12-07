@@ -7,6 +7,8 @@ import (
 	"github.com/go-teal/teal/pkg/configs"
 	"github.com/go-teal/teal/pkg/models"
 	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type ExecutorFunc func(ctx *TaskContext, modelProfile *configs.ModelProfile) (interface{}, error)
@@ -35,6 +37,9 @@ type RawModelAsset struct {
 
 // Execute implements Asset.
 func (r *RawModelAsset) Execute(ctx *TaskContext) (interface{}, error) {
+	trace.SpanFromContext(ctx.Context()).SetAttributes(
+		attribute.String("teal.asset.type", "raw"),
+	)
 	if f, ok := GetExecutors().Execurots[r.descriptor.Name]; ok {
 		return f(ctx, r.descriptor.ModelProfile)
 	} else {

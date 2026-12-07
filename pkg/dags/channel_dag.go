@@ -1,14 +1,19 @@
 package dags
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-teal/teal/pkg/configs"
 	"github.com/go-teal/teal/pkg/processing"
+	"github.com/go-teal/teal/pkg/tracing"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -44,6 +49,9 @@ type taskResult struct {
 	results              map[string]interface{}
 	resultChan           chan map[string]interface{}
 	remainingTasksNumber *atomic.Int32
+	ctx                  context.Context
+	span                 trace.Span
+	hasErrors            atomic.Bool
 }
 
 // Send implements DAG.
@@ -112,6 +120,7 @@ type TransitionTask struct {
 	Data         interface{}
 	StopSignal   bool
 	IngoreSignal bool
+	Ctx          context.Context
 }
 
 func initDagRoutine(dag *ChannelDag,
@@ -149,26 +158,67 @@ func initDagRoutine(dag *ChannelDag,
 }
 
 func (dag *ChannelDag) Push(taskId string, data interface{}, resultChan chan map[string]interface{}) chan map[string]interface{} {
+	return dag.PushContext(context.Background(), taskId, data, resultChan)
+}
+
+// PushContext starts a DAG run as a child of ctx (when ctx carries an active
+// OpenTelemetry span, the DAG span attaches to it; otherwise a new root trace
+// is started).
+func (dag *ChannelDag) PushContext(ctx context.Context, taskId string, data interface{}, resultChan chan map[string]interface{}) chan map[string]interface{} {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	taskUUID := uuid.New().String()
 
-	if resultChan != nil {
-		tr := &taskResult{
-			results:              make(map[string]interface{}),
-			remainingTasksNumber: new(atomic.Int32),
-			resultChan:           resultChan,
+	runCtx, runSpan := tracing.Tracer().Start(
+		ctx,
+		"teal.dag "+dag.DagInstanceName,
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(
+			attribute.String("teal.dag.name", dag.DagInstanceName),
+			attribute.String("teal.dag.uuid", dag.DagInstanceUUID),
+			attribute.String("teal.dag.mode", "channel"),
+			attribute.String("teal.task.id", taskId),
+			attribute.String("teal.task.uuid", taskUUID),
+			attribute.Int("teal.dag.assets_count", len(dag.assetsMap)),
+		),
+	)
+
+	if dag.numberOfFinalTasks == 0 || len(dag.dagGrpah) == 0 {
+		runSpan.End()
+		if resultChan != nil {
+			resultChan <- map[string]interface{}{}
 		}
-		tr.remainingTasksNumber.Store(int32(dag.numberOfFinalTasks))
-		dag.mu.Lock()
-		dag.completeTasksResults[taskId] = tr
-		dag.mu.Unlock()
+		return resultChan
 	}
+
+	tr := &taskResult{
+		results:              make(map[string]interface{}),
+		remainingTasksNumber: new(atomic.Int32),
+		resultChan:           resultChan,
+		ctx:                  runCtx,
+		span:                 runSpan,
+	}
+	tr.remainingTasksNumber.Store(int32(dag.numberOfFinalTasks))
+	dag.mu.Lock()
+	dag.completeTasksResults[taskId] = tr
+	dag.mu.Unlock()
 
 	log.Debug().Str("DAG", dag.DagInstanceName).Str("taskId", taskId).Str("taskUUID", taskUUID).Int("results", dag.numberOfFinalTasks).Msg("New task has been registred")
 	for _, assetName := range dag.dagGrpah[0] {
 		routine := dag.dagRoutineMap[assetName]
-		dag.propagateTask(taskId, taskUUID, "", false, false, routine.InputChannels, data)
+		dag.propagateTask(runCtx, taskId, taskUUID, "", false, false, routine.InputChannels, data)
 	}
 	return resultChan
+}
+
+func (dag *ChannelDag) markTaskError(taskId string) {
+	dag.mu.RLock()
+	tr, ok := dag.completeTasksResults[taskId]
+	dag.mu.RUnlock()
+	if ok && tr != nil {
+		tr.hasErrors.Store(true)
+	}
 }
 
 func (dag *ChannelDag) Stop() {
@@ -176,7 +226,7 @@ func (dag *ChannelDag) Stop() {
 
 	for _, assetName := range dag.dagGrpah[0] {
 		routine := dag.dagRoutineMap[assetName]
-		dag.propagateTask(STOP_TASK_ID, "", "", true, false, routine.InputChannels, nil)
+		dag.propagateTask(context.Background(), STOP_TASK_ID, "", "", true, false, routine.InputChannels, nil)
 	}
 }
 
@@ -192,6 +242,7 @@ func (routine *DagRoutine) run(wg *sync.WaitGroup) {
 		var ignore bool
 		var taskId string
 		var taskUUID string
+		var taskCtx context.Context
 		for channelName, inputChannel := range routine.InputChannels {
 			inputTask := <-inputChannel
 			log.Debug().
@@ -200,7 +251,7 @@ func (routine *DagRoutine) run(wg *sync.WaitGroup) {
 				Str("assetName", routine.Name).
 				Str("taskId", inputTask.TaskID).Msg("task received")
 			if inputTask.StopSignal {
-				routine.dag.propagateTask(inputTask.TaskID, inputTask.TaskUUID, routine.Name, true, true, routine.OutPutChannels, nil)
+				routine.dag.propagateTask(context.Background(), inputTask.TaskID, inputTask.TaskUUID, routine.Name, true, true, routine.OutPutChannels, nil)
 				log.Debug().
 					Str("DAG", routine.dag.DagInstanceName).
 					Str("channelName", channelName).
@@ -214,6 +265,12 @@ func (routine *DagRoutine) run(wg *sync.WaitGroup) {
 			params[channelName] = inputTask.Data
 			taskId = inputTask.TaskID
 			taskUUID = inputTask.TaskUUID
+			if taskCtx == nil && inputTask.Ctx != nil {
+				taskCtx = inputTask.Ctx
+			}
+		}
+		if taskCtx == nil {
+			taskCtx = context.Background()
 		}
 
 		if !ignore {
@@ -223,6 +280,17 @@ func (routine *DagRoutine) run(wg *sync.WaitGroup) {
 				Str("taskId", taskId).
 				Msg("Executing asset...")
 			startTaskTs := time.Now().UnixMilli()
+			assetCtx, assetSpan := tracing.Tracer().Start(
+				taskCtx,
+				"teal.asset "+routine.Name,
+				trace.WithSpanKind(trace.SpanKindInternal),
+				trace.WithAttributes(
+					attribute.String("teal.dag.name", routine.dag.DagInstanceName),
+					attribute.String("teal.task.id", taskId),
+					attribute.String("teal.task.uuid", taskUUID),
+					attribute.String("teal.asset.name", routine.Name),
+				),
+			)
 			// Create TaskContext
 			ctx := &processing.TaskContext{
 				TaskID:       taskId,
@@ -230,10 +298,15 @@ func (routine *DagRoutine) run(wg *sync.WaitGroup) {
 				InstanceName: routine.dag.DagInstanceName,
 				InstanceUUID: routine.dag.DagInstanceUUID,
 				Input:        params,
+				Ctx:          assetCtx,
 			}
 			outputData, err := routine.Asset.Execute(ctx)
 			stopTaskTs := time.Now().UnixMilli()
 			if err != nil {
+				assetSpan.RecordError(err)
+				assetSpan.SetStatus(codes.Error, err.Error())
+				assetSpan.End()
+				routine.dag.markTaskError(taskId)
 				log.Error().Caller().Stack().
 					Str("DAG", routine.dag.DagInstanceName).
 					Str("assetName", routine.Name).
@@ -241,7 +314,7 @@ func (routine *DagRoutine) run(wg *sync.WaitGroup) {
 					Float64("durationSec", float64(stopTaskTs-startTaskTs)/1000.0).
 					Err(err).
 					Msg("Asset Error")
-				routine.dag.propagateTask(taskId, taskUUID, routine.Name, false, true, routine.OutPutChannels, nil)
+				routine.dag.propagateTask(taskCtx, taskId, taskUUID, routine.Name, false, true, routine.OutPutChannels, nil)
 			} else {
 				if outputData != nil {
 					log.Debug().
@@ -264,6 +337,11 @@ func (routine *DagRoutine) run(wg *sync.WaitGroup) {
 							failed++
 						}
 					}
+					assetSpan.SetAttributes(
+						attribute.Int("teal.asset.tests_total", len(testResults)),
+						attribute.Int("teal.asset.tests_passed", passed),
+						attribute.Int("teal.asset.tests_failed", failed),
+					)
 					log.Info().
 						Str("DAG", routine.dag.DagInstanceName).
 						Str("assetName", routine.Name).
@@ -273,6 +351,7 @@ func (routine *DagRoutine) run(wg *sync.WaitGroup) {
 						Int("failed", failed).
 						Msg("Tests executed")
 				}
+				assetSpan.End()
 
 				stopTaskTs := time.Now().UnixMilli()
 				log.Info().
@@ -281,21 +360,34 @@ func (routine *DagRoutine) run(wg *sync.WaitGroup) {
 					Str("taskId", taskId).
 					Float64("durationSec", float64(stopTaskTs-startTaskTs)/1000.0).
 					Msg("Asset complete")
-				routine.dag.propagateTask(taskId, taskUUID, routine.Name, false, false, routine.OutPutChannels, outputData)
+				routine.dag.propagateTask(taskCtx, taskId, taskUUID, routine.Name, false, false, routine.OutPutChannels, outputData)
 			}
 		} else {
+			_, skippedSpan := tracing.Tracer().Start(
+				taskCtx,
+				"teal.asset "+routine.Name,
+				trace.WithSpanKind(trace.SpanKindInternal),
+				trace.WithAttributes(
+					attribute.String("teal.dag.name", routine.dag.DagInstanceName),
+					attribute.String("teal.task.id", taskId),
+					attribute.String("teal.task.uuid", taskUUID),
+					attribute.String("teal.asset.name", routine.Name),
+					attribute.Bool("teal.asset.skipped", true),
+				),
+			)
+			skippedSpan.End()
 			log.Warn().
 				Str("DAG", routine.dag.DagInstanceName).
 				Str("assetName", routine.Name).
 				Str("taskId", taskId).
 				Msg("Task has been ingored")
-			routine.dag.propagateTask(taskId, taskUUID, routine.Name, false, true, routine.OutPutChannels, nil)
+			routine.dag.propagateTask(taskCtx, taskId, taskUUID, routine.Name, false, true, routine.OutPutChannels, nil)
 		}
 	}
 
 }
 
-func (dag *ChannelDag) propagateTask(taskId string, taskUUID string, assetName string, stop bool, ingore bool, channels map[string]chan *TransitionTask, data interface{}) {
+func (dag *ChannelDag) propagateTask(taskCtx context.Context, taskId string, taskUUID string, assetName string, stop bool, ingore bool, channels map[string]chan *TransitionTask, data interface{}) {
 
 	if channels == nil {
 		log.Debug().
@@ -326,29 +418,65 @@ func (dag *ChannelDag) propagateTask(taskId string, taskUUID string, assetName s
 					Str("taskUUID", taskUUID).
 					Msg("Task complete")
 
+				runCtx := resultTask.ctx
+				if runCtx == nil {
+					runCtx = context.Background()
+				}
+
 				// Execute root tests after all DAG tasks are complete
 				if dag.testsMap != nil {
 					log.Info().Str("taskId", taskId).Str("taskUUID", taskUUID).Msg("Executing root tests")
-					rootCtx := &processing.TaskContext{
-						TaskID:       taskId,
-						TaskUUID:     taskUUID,
-						InstanceName: dag.DagInstanceName,
-						InstanceUUID: dag.DagInstanceUUID,
-					}
 					for testName, testCase := range dag.testsMap {
 						// Only run tests with "root." prefix
 						if len(testName) >= 5 && testName[:5] == "root." {
+							testCtx, testSpan := tracing.Tracer().Start(
+								runCtx,
+								"teal.test "+testName,
+								trace.WithSpanKind(trace.SpanKindInternal),
+								trace.WithAttributes(
+									attribute.String("teal.dag.name", dag.DagInstanceName),
+									attribute.String("teal.task.id", taskId),
+									attribute.String("teal.task.uuid", taskUUID),
+									attribute.String("teal.test.name", testName),
+									attribute.String("teal.test.scope", "root"),
+								),
+							)
+							rootCtx := &processing.TaskContext{
+								TaskID:       taskId,
+								TaskUUID:     taskUUID,
+								InstanceName: dag.DagInstanceName,
+								InstanceUUID: dag.DagInstanceUUID,
+								Ctx:          testCtx,
+							}
 							status, executedTestName, err := testCase.Execute(rootCtx)
 							if status {
+								testSpan.SetAttributes(attribute.String("teal.test.status", string(processing.TestStatusSuccess)))
 								log.Info().Str("taskId", taskId).Str("taskUUID", taskUUID).Str("testName", executedTestName).Msg("Root test passed")
 							} else {
+								testSpan.SetAttributes(attribute.String("teal.test.status", string(processing.TestStatusFailed)))
+								if err != nil {
+									testSpan.RecordError(err)
+									testSpan.SetStatus(codes.Error, err.Error())
+								} else {
+									testSpan.SetStatus(codes.Error, "root test failed")
+								}
 								log.Error().Str("taskId", taskId).Str("taskUUID", taskUUID).Str("testName", executedTestName).Err(err).Msg("Root test failed")
 							}
+							testSpan.End()
 						}
 					}
 				}
 
-				resultTask.resultChan <- resultTask.results
+				if resultTask.span != nil {
+					if resultTask.hasErrors.Load() {
+						resultTask.span.SetStatus(codes.Error, "one or more assets failed")
+					}
+					resultTask.span.End()
+				}
+
+				if resultTask.resultChan != nil {
+					resultTask.resultChan <- resultTask.results
+				}
 
 				dag.mu.Lock()
 				delete(dag.completeTasksResults, taskId)
@@ -365,6 +493,7 @@ func (dag *ChannelDag) propagateTask(taskId string, taskUUID string, assetName s
 			StopSignal:   stop,
 			IngoreSignal: ingore,
 			Data:         data,
+			Ctx:          taskCtx,
 		}
 		if stop {
 			close(output)

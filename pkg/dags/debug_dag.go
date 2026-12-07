@@ -1,6 +1,7 @@
 package dags
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -8,8 +9,12 @@ import (
 	"github.com/go-teal/teal/pkg/core"
 	"github.com/go-teal/teal/pkg/models"
 	"github.com/go-teal/teal/pkg/processing"
+	"github.com/go-teal/teal/pkg/tracing"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // NodeState represents the execution state of a node in the debug DAG
@@ -200,6 +205,16 @@ func (d *DebugDag) Run() *sync.WaitGroup {
 
 // Push implements DAG.Push - Executes assets sequentially according to dagGraph
 func (d *DebugDag) Push(taskId string, data interface{}, resultChan chan map[string]interface{}) chan map[string]interface{} {
+	return d.PushContext(context.Background(), taskId, data, resultChan)
+}
+
+// PushContext executes assets sequentially as a child of ctx (when ctx carries
+// an active OpenTelemetry span, the DAG span attaches to it; otherwise a new
+// root trace is started).
+func (d *DebugDag) PushContext(ctx context.Context, taskId string, data interface{}, resultChan chan map[string]interface{}) chan map[string]interface{} {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	taskUUID := uuid.New().String()
 	log.Info().Str("taskId", taskId).Str("taskUUID", taskUUID).Msg("DebugDag.Push() starting sequential execution")
 
@@ -216,6 +231,21 @@ func (d *DebugDag) Push(taskId string, data interface{}, resultChan chan map[str
 	go func() {
 		d.execMu.Lock()
 		defer d.execMu.Unlock()
+
+		runCtx, runSpan := tracing.Tracer().Start(
+			ctx,
+			"teal.dag "+d.DagInstanceName,
+			trace.WithSpanKind(trace.SpanKindInternal),
+			trace.WithAttributes(
+				attribute.String("teal.dag.name", d.DagInstanceName),
+				attribute.String("teal.dag.uuid", d.DagInstanceUUID),
+				attribute.String("teal.dag.mode", "debug"),
+				attribute.String("teal.task.id", taskId),
+				attribute.String("teal.task.uuid", taskUUID),
+				attribute.Int("teal.dag.assets_count", len(d.AssetsMap)),
+			),
+		)
+		hasAssetErrors := false
 
 		// Reset all node states and results.
 		d.mu.Lock()
@@ -274,16 +304,29 @@ func (d *DebugDag) Push(taskId string, data interface{}, resultChan chan map[str
 				node.StartTime = &startTime
 				d.mu.Unlock()
 
-				ctx := &processing.TaskContext{
+				assetCtx, assetSpan := tracing.Tracer().Start(
+					runCtx,
+					"teal.asset "+assetName,
+					trace.WithSpanKind(trace.SpanKindInternal),
+					trace.WithAttributes(
+						attribute.String("teal.dag.name", d.DagInstanceName),
+						attribute.String("teal.task.id", taskId),
+						attribute.String("teal.task.uuid", taskUUID),
+						attribute.String("teal.asset.name", assetName),
+					),
+				)
+
+				taskCtx := &processing.TaskContext{
 					TaskID:       taskId,
 					TaskUUID:     taskUUID,
 					InstanceName: d.DagInstanceName,
 					InstanceUUID: d.DagInstanceUUID,
 					Input:        inputData,
+					Ctx:          assetCtx,
 				}
 
 				// Asset.Execute may run DB queries — do NOT hold d.mu here.
-				result, err := node.Asset.Execute(ctx)
+				result, err := node.Asset.Execute(taskCtx)
 				endTime := time.Now()
 				execDuration := endTime.Sub(startTime).Milliseconds()
 
@@ -300,6 +343,10 @@ func (d *DebugDag) Push(taskId string, data interface{}, resultChan chan map[str
 				d.mu.Unlock()
 
 				if err != nil {
+					hasAssetErrors = true
+					assetSpan.RecordError(err)
+					assetSpan.SetStatus(codes.Error, err.Error())
+					assetSpan.End()
 					log.Error().Caller().
 						Str("taskId", taskId).
 						Str("assetName", assetName).
@@ -327,7 +374,7 @@ func (d *DebugDag) Push(taskId string, data interface{}, resultChan chan map[str
 					log.Info().Str("taskId", taskId).Str("taskUUID", taskUUID).Str("assetName", assetName).Int("tests", len(node.Tests)).Msg("Running tests")
 
 					testStartTime := time.Now()
-					testResults := node.Asset.RunTests(ctx, d.TestsMap)
+					testResults := node.Asset.RunTests(taskCtx, d.TestsMap)
 					testEndTime := time.Now()
 					testDuration := testEndTime.Sub(testStartTime).Milliseconds()
 
@@ -400,7 +447,13 @@ func (d *DebugDag) Push(taskId string, data interface{}, resultChan chan map[str
 							Int64("testDurationMs", testDuration).
 							Msg("All tests passed")
 					}
+					assetSpan.SetAttributes(
+						attribute.Int("teal.asset.tests_total", len(testResults)),
+						attribute.Int("teal.asset.tests_passed", passed),
+						attribute.Int("teal.asset.tests_failed", failed),
+					)
 				}
+				assetSpan.End()
 			}
 		}
 
@@ -425,11 +478,24 @@ func (d *DebugDag) Push(taskId string, data interface{}, resultChan chan map[str
 			for testName, testCase := range d.TestsMap {
 				// Only run tests with "root." prefix
 				if len(testName) >= 5 && testName[:5] == "root." {
+					testCtx, testSpan := tracing.Tracer().Start(
+						runCtx,
+						"teal.test "+testName,
+						trace.WithSpanKind(trace.SpanKindInternal),
+						trace.WithAttributes(
+							attribute.String("teal.dag.name", d.DagInstanceName),
+							attribute.String("teal.task.id", taskId),
+							attribute.String("teal.task.uuid", taskUUID),
+							attribute.String("teal.test.name", testName),
+							attribute.String("teal.test.scope", "root"),
+						),
+					)
 					rootCtx := &processing.TaskContext{
 						TaskID:       taskId,
 						TaskUUID:     taskUUID,
 						InstanceName: d.DagInstanceName,
 						InstanceUUID: d.DagInstanceUUID,
+						Ctx:          testCtx,
 					}
 					startTime := time.Now()
 					// testCase.Execute runs DB queries — no lock held.
@@ -444,13 +510,22 @@ func (d *DebugDag) Push(taskId string, data interface{}, resultChan chan map[str
 					if status {
 						testResult.Status = processing.TestStatusSuccess
 						testResult.Message = "Root test passed"
+						testSpan.SetAttributes(attribute.String("teal.test.status", string(testResult.Status)))
 						log.Info().Str("taskId", taskId).Str("taskUUID", taskUUID).Str("testName", executedTestName).Int64("durationMs", duration).Msg("Root test passed")
 					} else {
 						testResult.Status = processing.TestStatusFailed
 						testResult.Error = err
 						testResult.Message = "Root test failed"
+						testSpan.SetAttributes(attribute.String("teal.test.status", string(testResult.Status)))
+						if err != nil {
+							testSpan.RecordError(err)
+							testSpan.SetStatus(codes.Error, err.Error())
+						} else {
+							testSpan.SetStatus(codes.Error, "root test failed")
+						}
 						log.Error().Str("taskId", taskId).Str("taskUUID", taskUUID).Str("testName", executedTestName).Int64("durationMs", duration).Err(err).Msg("Root test failed")
 					}
+					testSpan.End()
 
 					d.mu.Lock()
 					d.RootTestResults = append(d.RootTestResults, testResult)
@@ -458,6 +533,11 @@ func (d *DebugDag) Push(taskId string, data interface{}, resultChan chan map[str
 				}
 			}
 		}
+
+		if hasAssetErrors {
+			runSpan.SetStatus(codes.Error, "one or more assets failed")
+		}
+		runSpan.End()
 
 		// Send results back through the channel
 		select {

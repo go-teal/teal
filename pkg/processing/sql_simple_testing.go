@@ -6,7 +6,10 @@ import (
 	pongo2 "github.com/flosch/pongo2/v6"
 	"github.com/go-teal/teal/pkg/core"
 	"github.com/go-teal/teal/pkg/models"
+	"github.com/go-teal/teal/pkg/tracing"
 	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type SQLModelTestCase struct {
@@ -41,6 +44,11 @@ func (mt *SQLModelTestCase) Execute(ctx *TaskContext) (bool, string, error) {
 		log.Error().Caller().Stack().Str("taskId", ctx.TaskID).Str("taskUUID", ctx.TaskUUID).Err(err).Str("sql", mt.descriptor.CountTestSQL).Msg("Failed to execute test SQL template")
 		return false, mt.descriptor.Name, err
 	}
+
+	trace.SpanFromContext(ctx.Context()).SetAttributes(
+		attribute.String("teal.db.connection", mt.descriptor.TestProfile.Connection),
+		attribute.String("db.query.text", tracing.TruncateSQL(sqlQuery, tracing.DefaultMaxSQLBytes)),
+	)
 
 	msg, err := dbConnection.SimpleTest(sqlQuery)
 
