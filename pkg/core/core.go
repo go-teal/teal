@@ -157,7 +157,7 @@ func preLoadEnvs(connectionConfig *configs.DBConnectionConfig) {
 
 	if connectionConfig.Config.DBSSLModeEnv != "" {
 		if value, ok := os.LookupEnv(connectionConfig.Config.DBSSLModeEnv); ok {
-			connectionConfig.Config.DBSSLModeEnv = value
+			connectionConfig.Config.DBSSLMode = value
 		}
 	}
 }

@@ -17,6 +17,7 @@
   - [Databases](#databases)
     - [DuckDB](#duckdb)
     - [PostgreSQL](#postgresql)
+    - [MySQL](#mysql)
   - [Raw Assets](#raw-assets)
     - [Registration and declaration of a raw asset](#registration-and-declaration-of-a-raw-asset)
   - [Data testing](#data-testing)
@@ -998,6 +999,39 @@ checks out separate connections from the pool. With the default of 4, a DAG with
 more concurrently-runnable assets will queue on `Begin()`; bump `pool_max_conns`
 to widen the concurrency.
 
+### MySQL
+
+1. Specific config params:
+
+| Param            | Type   | Description                                                                                                  |
+|------------------|--------|--------------------------------------------------------------------------------------------------------------|
+| connections.type | String | `mysql`                                                                                                      |
+| host             | String | The hostname or IP address of the MySQL server. Defaults to `127.0.0.1`.                                     |
+| host_env         | String | The environment variable name for the MySQL server hostname or IP address.                                   |
+| port             | Int    | The port number on which the MySQL server is running. Defaults to `3306`.                                    |
+| port_env         | String | The environment variable name for the MySQL server port number.                                              |
+| database         | String | The default database (schema) to connect to on the MySQL server.                                             |
+| database_env     | String | The environment variable name for the MySQL database name.                                                   |
+| user             | String | The username for authenticating to the MySQL server.                                                         |
+| user_env         | String | The environment variable name for the MySQL username.                                                        |
+| password         | String | The password for authenticating to the MySQL server.                                                         |
+| password_env     | String | The environment variable name for the MySQL password.                                                        |
+| db_root_cert     | String | Path to the root CA certificate file for TLS connections to the MySQL server.                                |
+| db_root_cert_env | String | The environment variable name for the path to the root CA certificate file.                                  |
+| db_cert          | String | Path to the client certificate file for TLS connections to the MySQL server.                                 |
+| db_cert_env      | String | The environment variable name for the path to the client certificate file.                                   |
+| db_key           | String | Path to the client key file for TLS connections to the MySQL server.                                         |
+| db_key_env       | String | The environment variable name for the path to the client key file.                                           |
+| db_sslnmode      | String | TLS mode: `disable`/`false`, `prefer`/`preferred`, `require`/`skip-verify`, `verify-ca`, `verify-full`/`true`. |
+| db_sslnmode_env  | String | The environment variable name for specifying the TLS mode.                                                   |
+| pool_max_conns   | Int    | Max open connections in the `database/sql` pool (`0` = unlimited).                                           |
+| extraParams      | Object | Extra `go-sql-driver/mysql` DSN parameters (e.g., `charset`, `collation`, `timeout`, `loc`).                 |
+
+The MySQL driver is built in using `github.com/go-sql-driver/mysql` (`*sql.DB` pool),
+enables `MultiStatements` for generated multi-statement DDL, serializes stage schema
+creation with `GET_LOCK`/`RELEASE_LOCK`, and emits `mysql.query` OpenTelemetry child
+spans when context-aware queries run on `GetRawConnection().(*sql.DB)`.
+
 ## Raw Assets
 
 Raw assets are custom functions written in Go that can accept and return dataframes and contain any other custom logic.
@@ -1216,6 +1250,7 @@ teal.dag <DagInstanceName>                      (Internal — root span for the 
 | `teal.sql.<op>` | `teal.asset.name`, `teal.sql.operation`, `teal.db.connection`, `db.query.text` (UTF-8 truncated to 4096 bytes) |
 | `teal.test <name>` | `teal.test.name`, `teal.test.scope` (`asset`\|`root`), `teal.test.status` (`SUCCESS`\|`FAILED`\|`NOT_FOUND`), `teal.db.connection`, `db.query.text` |
 | `pgx.query` | `db.system.name=postgresql`, `db.system=postgresql`, `db.namespace`, `db.query.text` (only emitted when `ctx` carries an active span; `pgx.ErrNoRows` is not recorded as an error) |
+| `mysql.query` | `db.system.name=mysql`, `db.system=mysql`, `db.namespace`, `db.query.text` (only emitted when `ctx` carries an active span; `sql.ErrNoRows` is not recorded as an error) |
 
 ## Docker Deployment
 

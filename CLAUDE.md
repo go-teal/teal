@@ -79,6 +79,7 @@ Teal is a Go-based ETL tool that generates Go code from SQL models, creating dat
 4. **Database Drivers (`pkg/drivers/`)**:
    - **DuckDB**: Supports extensions, dataframe operations, and custom configurations
    - **PostgreSQL**: Full SSL support, environment variable configuration
+   - **MySQL**: Built-in `go-sql-driver/mysql` driver with TLS, connection pooling, OpenTelemetry tracing, and DataFrame support
    - Factory pattern for driver instantiation
    - Cross-database references via `gota.DataFrame` when `is_data_framed: true`
 
@@ -343,6 +344,12 @@ Teal uses a clean interface-based abstraction pattern for database drivers, impl
      - Context-aware operations for proper cancellation
      - DataFrame integration via `postgres_dataframe.go`
 
+   - **MySQL** (`mysql.go`): Production-grade relational database
+     - Full TLS support with optional root CA and client certificate authentication
+     - Built-in `go-sql-driver/mysql` (`*sql.DB` pool) with `MultiStatements` enabled and `GET_LOCK`/`RELEASE_LOCK` schema creation serialization
+     - OpenTelemetry query tracing via `mysql_tracer.go`
+     - DataFrame integration via `mysql_dataframe.go`
+
 ### Adding a New Database Driver
 
 To add support for a new database, implement the `DBDriver` interface:
@@ -516,7 +523,7 @@ Teal is a developer tool, not a multi-tenant runtime. The trust boundary is the 
 - **What IS a real boundary:** the debug HTTP API (`pkg/services/debugging/`, `pkg/ui/`) is local-dev only. It must never be exposed to a network unless that is an explicit feature with auth. The DAG/driver runtime code (`pkg/dags/`, `pkg/drivers/`, `pkg/processing/` at execute time) handles production data — concurrency bugs, transaction leaks, and unintended `defer` behavior in those paths ARE real bugs and should be fixed.
 
 ### Fail-fast policy in DB drivers
-`pkg/drivers/postgres.go` and `pkg/drivers/duckdb.go` deliberately `panic(err)` when low-level introspection fails (`CheckSchemaExists`, `CheckTableExists`, `GetListOfFields`, etc.). **This is intentional, not a bug.** If we cannot verify the state of the target database, the only safe action for an ETL tool is to abort the whole process rather than continue writing potentially incorrect data. Do not "fix" these panics by converting them to error returns. The fail-fast crash is a data-protection measure.
+`pkg/drivers/postgres.go`, `pkg/drivers/mysql.go`, and `pkg/drivers/duckdb.go` deliberately `panic(err)` when low-level introspection fails (`CheckSchemaExists`, `CheckTableExists`, `GetListOfFields`, etc.). **This is intentional, not a bug.** If we cannot verify the state of the target database, the only safe action for an ETL tool is to abort the whole process rather than continue writing potentially incorrect data. Do not "fix" these panics by converting them to error returns. The fail-fast crash is a data-protection measure.
 
 The corollary: if you ever add new driver methods, follow the same convention — failing introspection panics; only expected, recoverable conditions (e.g. "table doesn't exist") return a typed error or boolean.
 

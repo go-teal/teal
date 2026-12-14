@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.5.0] 2026-12-14
+
+### Added
+
+- **Встроенный драйвер MySQL** (`type: mysql` на базе `github.com/go-sql-driver/mysql v1.11.0`,
+  полный паритет с драйвером PostgreSQL):
+  - `MySQLDBEngine` ([`pkg/drivers/mysql.go`](pkg/drivers/mysql.go)) с `MultiStatements`,
+    пулом подключений (`pool_max_conns`), параметрами `extraParams` и полной поддержкой TLS
+    (`db_sslnmode`, `db_root_cert`, `db_cert`, `db_key` и их `*_env`-переменные).
+  - Потокобезопасное и межпроцессное создание схем `CreateSchema` через `sync.Mutex` +
+    именованный advisory lock `GET_LOCK`/`RELEASE_LOCK`.
+  - `ToDataFrame` и батчевый параметризованный `PersistDataFrame` во временную таблицу
+    (`pkg/drivers/mysql_dataframe.go`) + `SimpleTest` (`pkg/drivers/mysql_test_cases.go`).
+  - Нативный OpenTelemetry-трейсинг (`mysql.query` в `pkg/drivers/mysql_tracer.go`) при
+    наличии активного спана в контексте.
+  - Иконка MySQL в Debug UI (`teal-ui`, вшита в `internal/domain/services/dist/`).
+  - Юнит-тесты и live-интеграционные тесты на MySQL 8.4 (`TEAL_TEST_MYSQL_HOST`).
+
+### Fixed
+
+- Исправлена загрузка `db_sslnmode_env` в `pkg/core/core.go` (ранее значение из env
+  записывалось обратно в `DBSSLModeEnv` вместо `DBSSLMode`).
+
 ## [1.4.1] 2026-12-07
 
 ### Security & Dependencies
