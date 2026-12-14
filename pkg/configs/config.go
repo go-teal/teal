@@ -38,7 +38,7 @@ type DBConnectionConfig struct {
 		DBSSLModeEnv string `yaml:"db_sslnmode_env"`
 
 		// PoolMaxConns sets the connection pool's max open connections.
-		// 0 = driver default. Honored by the postgres and mysql drivers.
+		// 0 = driver default. Honored by the postgres, mysql, and clickhouse drivers.
 		PoolMaxConns int `yaml:"pool_max_conns"`
 
 		Extensions  []string `yaml:"extensions"`

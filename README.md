@@ -18,6 +18,7 @@
     - [DuckDB](#duckdb)
     - [PostgreSQL](#postgresql)
     - [MySQL](#mysql)
+    - [ClickHouse](#clickhouse)
   - [Raw Assets](#raw-assets)
     - [Registration and declaration of a raw asset](#registration-and-declaration-of-a-raw-asset)
   - [Data testing](#data-testing)
@@ -1032,6 +1033,42 @@ enables `MultiStatements` for generated multi-statement DDL, serializes stage sc
 creation with `GET_LOCK`/`RELEASE_LOCK`, and emits `mysql.query` OpenTelemetry child
 spans when context-aware queries run on `GetRawConnection().(*sql.DB)`.
 
+### ClickHouse
+
+1. Specific config params:
+
+| Param            | Type   | Description                                                                                                  |
+|------------------|--------|--------------------------------------------------------------------------------------------------------------|
+| connections.type | String | `clickhouse`                                                                                                 |
+| host             | String | The hostname or IP address of the ClickHouse server. Defaults to `127.0.0.1`.                                |
+| host_env         | String | The environment variable name for the ClickHouse server hostname or IP address.                              |
+| port             | Int    | The port number on which the ClickHouse server is running. Defaults to `9000` (`8123` when `protocol=http`).|
+| port_env         | String | The environment variable name for the ClickHouse server port number.                                         |
+| database         | String | The default database to connect to on the ClickHouse server. Defaults to `default`.                          |
+| database_env     | String | The environment variable name for the ClickHouse database name.                                              |
+| user             | String | The username for authenticating to the ClickHouse server. Defaults to `default`.                             |
+| user_env         | String | The environment variable name for the ClickHouse username.                                                   |
+| password         | String | The password for authenticating to the ClickHouse server.                                                    |
+| password_env     | String | The environment variable name for the ClickHouse password.                                                   |
+| db_root_cert     | String | Path to the root CA certificate file for TLS connections to the ClickHouse server.                           |
+| db_root_cert_env | String | The environment variable name for the path to the root CA certificate file.                                  |
+| db_cert          | String | Path to the client certificate file for TLS connections to the ClickHouse server.                            |
+| db_cert_env      | String | The environment variable name for the path to the client certificate file.                                   |
+| db_key           | String | Path to the client key file for TLS connections to the ClickHouse server.                                    |
+| db_key_env       | String | The environment variable name for the path to the client key file.                                           |
+| db_sslnmode      | String | TLS mode: `disable`/`false`, `require`/`skip-verify`, `verify-ca`, `verify-full`/`true`.                     |
+| db_sslnmode_env  | String | The environment variable name for specifying the TLS mode.                                                   |
+| pool_max_conns   | Int    | Max open connections in the `database/sql` pool (`0` = default of `5`).                                      |
+| extraParams      | Object | Driver & ClickHouse settings: `protocol` (`native`\|`http`), `compression` (`lz4`\|`lz4hc`\|`zstd`\|`gzip`\|`deflate`\|`br`\|`none`), `table_engine` (default `MergeTree()`), `dial_timeout`, `read_timeout`, plus any ClickHouse query setting (e.g., `max_execution_time`). |
+
+The ClickHouse driver is built in using `github.com/ClickHouse/clickhouse-go/v2`
+(`*sql.DB` pool over the native TCP or HTTP protocol), adapts Teal's generated CTAS
+and `INSERT INTO` statements for ClickHouse (`ENGINE = MergeTree() ORDER BY (<primary_key_fields>|tuple())`,
+single-statement execution, skipping unsupported standalone `CREATE INDEX` statements),
+supports cross-database `DataFrame` transfer via `Memory` temporary tables, and emits
+`clickhouse.query` OpenTelemetry child spans when context-aware queries run on
+`GetRawConnection().(*sql.DB)`.
+
 ## Raw Assets
 
 Raw assets are custom functions written in Go that can accept and return dataframes and contain any other custom logic.
@@ -1251,6 +1288,7 @@ teal.dag <DagInstanceName>                      (Internal — root span for the 
 | `teal.test <name>` | `teal.test.name`, `teal.test.scope` (`asset`\|`root`), `teal.test.status` (`SUCCESS`\|`FAILED`\|`NOT_FOUND`), `teal.db.connection`, `db.query.text` |
 | `pgx.query` | `db.system.name=postgresql`, `db.system=postgresql`, `db.namespace`, `db.query.text` (only emitted when `ctx` carries an active span; `pgx.ErrNoRows` is not recorded as an error) |
 | `mysql.query` | `db.system.name=mysql`, `db.system=mysql`, `db.namespace`, `db.query.text` (only emitted when `ctx` carries an active span; `sql.ErrNoRows` is not recorded as an error) |
+| `clickhouse.query` | `db.system.name=clickhouse`, `db.system=clickhouse`, `db.namespace`, `db.query.text` (only emitted when `ctx` carries an active span; `sql.ErrNoRows` is not recorded as an error) |
 
 ## Docker Deployment
 
@@ -1419,8 +1457,8 @@ see CHANGELOG.md
 
 #### Database support <!-- omit from toc -->
 
-- [ ] MySQL
-- [ ] ClickHouse
+- [x] MySQL
+- [x] ClickHouse
 - [ ] SnowFlake
 - [ ] Apache Spark
 

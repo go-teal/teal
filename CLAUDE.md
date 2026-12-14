@@ -80,6 +80,7 @@ Teal is a Go-based ETL tool that generates Go code from SQL models, creating dat
    - **DuckDB**: Supports extensions, dataframe operations, and custom configurations
    - **PostgreSQL**: Full SSL support, environment variable configuration
    - **MySQL**: Built-in `go-sql-driver/mysql` driver with TLS, connection pooling, OpenTelemetry tracing, and DataFrame support
+   - **ClickHouse**: Built-in `ClickHouse/clickhouse-go/v2` driver with native/HTTP protocols, TLS, connection pooling, MergeTree CTAS adaptation, OpenTelemetry tracing, and DataFrame support
    - Factory pattern for driver instantiation
    - Cross-database references via `gota.DataFrame` when `is_data_framed: true`
 
@@ -350,6 +351,12 @@ Teal uses a clean interface-based abstraction pattern for database drivers, impl
      - OpenTelemetry query tracing via `mysql_tracer.go`
      - DataFrame integration via `mysql_dataframe.go`
 
+   - **ClickHouse** (`clickhouse.go`): High-performance columnar OLAP database
+     - Built-in `github.com/ClickHouse/clickhouse-go/v2` (`*sql.DB` pool) supporting native TCP (`9000`) and HTTP (`8123`) protocols, compression, and full TLS
+     - SQL adaptation in `clickhouse_sql.go` (splits statements, rewrites CTAS to `ENGINE = MergeTree() ORDER BY (<pk>|tuple())`, unwraps `INSERT INTO ... (SELECT ...)`)
+     - OpenTelemetry query tracing via `clickhouse_tracer.go`
+     - DataFrame integration via `clickhouse_dataframe.go` (`Memory` temporary tables)
+
 ### Adding a New Database Driver
 
 To add support for a new database, implement the `DBDriver` interface:
@@ -523,7 +530,7 @@ Teal is a developer tool, not a multi-tenant runtime. The trust boundary is the 
 - **What IS a real boundary:** the debug HTTP API (`pkg/services/debugging/`, `pkg/ui/`) is local-dev only. It must never be exposed to a network unless that is an explicit feature with auth. The DAG/driver runtime code (`pkg/dags/`, `pkg/drivers/`, `pkg/processing/` at execute time) handles production data — concurrency bugs, transaction leaks, and unintended `defer` behavior in those paths ARE real bugs and should be fixed.
 
 ### Fail-fast policy in DB drivers
-`pkg/drivers/postgres.go`, `pkg/drivers/mysql.go`, and `pkg/drivers/duckdb.go` deliberately `panic(err)` when low-level introspection fails (`CheckSchemaExists`, `CheckTableExists`, `GetListOfFields`, etc.). **This is intentional, not a bug.** If we cannot verify the state of the target database, the only safe action for an ETL tool is to abort the whole process rather than continue writing potentially incorrect data. Do not "fix" these panics by converting them to error returns. The fail-fast crash is a data-protection measure.
+`pkg/drivers/postgres.go`, `pkg/drivers/mysql.go`, `pkg/drivers/clickhouse.go`, and `pkg/drivers/duckdb.go` deliberately `panic(err)` when low-level introspection fails (`CheckSchemaExists`, `CheckTableExists`, `GetListOfFields`, etc.). **This is intentional, not a bug.** If we cannot verify the state of the target database, the only safe action for an ETL tool is to abort the whole process rather than continue writing potentially incorrect data. Do not "fix" these panics by converting them to error returns. The fail-fast crash is a data-protection measure.
 
 The corollary: if you ever add new driver methods, follow the same convention — failing introspection panics; only expected, recoverable conditions (e.g. "table doesn't exist") return a typed error or boolean.
 

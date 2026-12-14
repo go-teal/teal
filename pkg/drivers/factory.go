@@ -7,9 +7,10 @@ import (
 )
 
 var Factories = map[string]DBconnectionFactory{
-	"duckdb":   InitDuckDBEnginFactory(),
-	"postgres": InitPostgresDBEnginFactory(),
-	"mysql":    InitMySQLDBEngineFactory(),
+	"duckdb":     InitDuckDBEnginFactory(),
+	"postgres":   InitPostgresDBEnginFactory(),
+	"mysql":      InitMySQLDBEngineFactory(),
+	"clickhouse": InitClickHouseDBEngineFactory(),
 }
 
 // This method can be used to register a custom database engine
